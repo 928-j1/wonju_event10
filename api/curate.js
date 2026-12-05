@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
 
+// 검색은 오래 걸릴 수 있어 서버 실행 제한을 늘림
+export const config = { maxDuration: 60 };
+
 export default async function handler(req, res) {
   res.setHeader("Cache-Control", "no-store");
 
@@ -31,8 +34,8 @@ export default async function handler(req, res) {
 
     // 1. Gemini API 키 불러오기
     const apiKey =
-      String(userKey || "").trim() ||
-      process.env.GEMINI_API_KEY;
+      process.env.GEMINI_API_KEY ||
+      String(userKey || "").trim();
 
     if (!apiKey) {
       return res.status(400).json({
@@ -138,31 +141,37 @@ export default async function handler(req, res) {
     `;
 
     // 5. Gemini API 및 실시간 Google 검색 연동
-    const model =
-      process.env.GEMINI_MODEL || "gemini-4-hydrogen";
+    const models = [...new Set([
+      process.env.GEMINI_MODEL || "gemini-3.8-flash",
+      "gemini-3.8-flash"
+    ])];
 
-    const response = await fetch(
-      "https://generativelanguage.googleapis.com/v1beta/interactions",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": apiKey,
-          "Api-Revision": "2026-05-20"
-        },
-        body: JSON.stringify({
-          model: model,
-          input: prompt,
-          tools: [
-            {
-              type: "google_search"
-            }
-          ]
-        })
-      }
-    );
+    let response;
+    let geminiData;
 
-    const geminiData = await response.json();
+    for (const model of models) {
+      response = await fetch(
+        "https://generativelanguage.googleapis.com/v1beta/interactions",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
+            "Api-Revision": "2026-05-20"
+          },
+          body: JSON.stringify({
+            model: model,
+            input: prompt,
+            tools: [{ type: "google_search" }]
+          })
+        }
+      );
+
+      geminiData = await response.json().catch(() => ({}));
+
+      // 모델을 못 찾는 경우에만 다음 모델 시도
+      if (response.status !== 404) break;
+    }
 
     // 6. API 오류 처리
     if (!response.ok) {
@@ -182,9 +191,12 @@ export default async function handler(req, res) {
         message = "API 사용량 한도를 초과했습니다.";
       }
 
+      const detail = String(geminiData?.error?.message || "").slice(0, 300);
+      console.error("Gemini error:", response.status, detail);
+
       return res.status(502).json({
         success: false,
-        error: message
+        error: `${message} (${response.status}) ${detail}`
       });
     }
 
@@ -246,12 +258,7 @@ export default async function handler(req, res) {
     );
 
     // 9. 기존 원행 달력 데이터 형식에 맞게 변환
-    const validCategories = [
-      "축제",
-      "공연",
-      "전시",
-      "대학·청년"
-    ];
+    const validCategories = ["축제", "공연", "전시", "대학·청년"];
 
     const isValidDate = value => {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(value || "")) {
@@ -267,10 +274,7 @@ export default async function handler(req, res) {
     const safeUrl = value => {
       try {
         const url = new URL(value);
-
-        return url.protocol === "https:"
-          ? url.href
-          : "";
+        return url.protocol === "https:" ? url.href : "";
       } catch {
         return "";
       }
@@ -291,7 +295,6 @@ export default async function handler(req, res) {
       )
       .slice(0, 15)
       .map(event => {
-
         const id = createHash("sha256")
           .update(event.title + event.startDate)
           .digest("hex")
@@ -319,26 +322,27 @@ export default async function handler(req, res) {
         };
       });
 
-    // 출처가 없는 추천 결과는 반환하지 않음
-    if (recommendations.length > 0 && sources.length === 0) {
-      return res.status(502).json({
-        success: false,
-        error: "검색 출처를 확인하지 못했습니다."
-      });
-    }
+    // 출처 표시가 빠진 응답은 버리지 않고 확인 안내를 붙임
+    const sourceNote = recommendations.length > 0 && sources.length === 0
+      ? (lang === "en"
+        ? "⚠️ Source links are missing. Please check official announcements. "
+        : "⚠️ 출처 링크가 없는 결과입니다. 공식 공고를 확인하세요. ")
+      : "";
 
     // 10. index.html로 최종 결과 전달
     return res.status(200).json({
       success: true,
       title: result.title || "원주 맞춤 행사 추천",
-      courseSummary: result.courseSummary ||
-        "검색 결과를 확인해주세요.",
+      courseSummary: sourceNote + (result.courseSummary ||
+        "검색 결과를 확인해주세요."),
       recommendations: recommendations,
       sources: sources,
       searchedAt: new Date().toISOString()
     });
 
   } catch (error) {
+    console.error("curate error:", error);
+
     return res.status(500).json({
       success: false,
       error: "행사 검색 또는 AI 응답 처리 중 오류가 발생했습니다."
